@@ -53,6 +53,9 @@ resolver.define(
 resolver.define('projectOverview', wrap((req) => dockside().projectOverview({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
 resolver.define('saveSettings', wrap((req) => dockside().saveSettings({ projectKey: projectKeyOf(req), settings: req.payload?.settings, accountId: accountOf(req) })));
 resolver.define('setupIssueType', wrap((req) => dockside().setupIssueType({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
+// "Load demo data" is several short calls: the page invokes seedDemoStep until it answers done. Each one stays far from the 25 s limit.
+resolver.define('seedDemoStep', wrap((req) => dockside().seedDemoStep({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
+// Kept for a page that was already open when the app was updated.
 resolver.define('seedDemo', wrap((req) => dockside().seedDemo({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
 
 export const handler = resolver.getDefinitions();

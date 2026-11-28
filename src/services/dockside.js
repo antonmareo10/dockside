@@ -23,6 +23,8 @@ export const AGENT = { key: 'receiving-clerk', name: 'Receiving Clerk' };
 const TEXT_ATTACHMENT = /\.(txt|csv|tsv|json)$/i;
 const MAX_ATTACHMENT_BYTES = 200 * 1024;
 const ISSUE_FIELDS = ['summary', 'description', 'issuetype', 'labels', 'attachment', 'project', 'status'];
+// A demo load step holds this lock while it runs. Forge stops a resolver at 25 s, so a lock older than this is from a call that died.
+export const DEMO_STEP_LOCK_MS = 30000;
 
 export class AccessError extends Error {
   constructor(message) {
@@ -55,6 +57,7 @@ export const keys = {
   audit: (p, ts, r) => `audit#${p}#${invertTs(ts)}#${r}`,
   auditPrefix: (p) => `audit#${p}#`,
   demo: (p) => `demo#${p}`,
+  demoProgress: (p) => `demo-progress#${p}`,
 };
 
 const isJiraStatus = (e, ...codes) => e && typeof e.status === 'number' && codes.includes(e.status);
@@ -86,10 +89,13 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
       if (!byItem.has(k)) byItem.set(k, []);
       byItem.get(k).push(e);
     }
-    for (const [k, list] of byItem) {
-      const existing = (await store.get(k))?.entries ?? [];
-      await store.set(k, { entries: mergeEntries(existing, list) });
-    }
+    // One key per supplier and item, so the writes do not touch each other and can go together.
+    await Promise.all(
+      [...byItem].map(async ([k, list]) => {
+        const existing = (await store.get(k))?.entries ?? [];
+        await store.set(k, { entries: mergeEntries(existing, list) });
+      })
+    );
   }
 
   async function permissions(projectKey, perms) {
@@ -244,10 +250,11 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
     const marker = await store.get(keys.marker(key));
     if (!isDeliveryNote(issue, marker)) return { skipped: true, reason: 'not-a-delivery-note', issueKey: key, projectKey };
 
-    const settings = await getSettings(projectKey);
+    // Independent reads, so they go together.
+    const [settings, savedExtraction, previous] = await Promise.all([getSettings(projectKey), store.get(keys.extraction(key)), store.get(keys.result(projectKey, key))]);
     const { text, origin } = await noteTextFor(issue, reader);
     const textHash = hashText(text);
-    let extraction = await store.get(keys.extraction(key));
+    let extraction = savedExtraction;
     if (extraction && extraction.textHash !== textHash) {
       await store.delete(keys.extraction(key));
       extraction = null;
@@ -259,7 +266,6 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
     const duplicateOf = await findDuplicate(projectKey, preliminary, key);
     const result = duplicateOf ? checkDeliveryNote(note, { history, settings, issueKey: key, duplicateOf, originalText: extraction ? text : null }) : preliminary;
 
-    const previous = await store.get(keys.result(projectKey, key));
     const contentHash = hashText(`${textHash}|${extraction ? JSON.stringify(extraction.json) : ''}`);
     const at = now();
     let decision = previous?.decision ?? null;
@@ -439,12 +445,13 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
       if (isJiraStatus(e, 403, 404)) throw new AccessError(`No access to project ${projectKey}, or it does not exist.`);
       throw e;
     }
-    const [results, history, auditRows, settings, demo, perms] = await Promise.all([
+    const [results, history, auditRows, settings, demo, demoProgress, perms] = await Promise.all([
       loadResults(projectKey),
       loadHistory(projectKey),
       store.list(keys.auditPrefix(projectKey), 30),
       getSettings(projectKey),
       store.get(keys.demo(projectKey)),
+      store.get(keys.demoProgress(projectKey)),
       permissions(projectKey, ['ADMINISTER_PROJECTS', 'CREATE_ISSUES', 'ADMINISTER']),
     ]);
     const live = results.filter((r) => r.decision?.status !== 'accepted');
@@ -476,6 +483,8 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
       permissions: { canAdmin: perms.ADMINISTER_PROJECTS, canCreate: perms.CREATE_ISSUES, isJiraAdmin: perms.ADMINISTER },
       setup: { hasDeliveryNoteType: issueTypes.some((t) => TYPE_NAMES.has(normalize(t.name))), teamManaged: project.style === 'next-gen' || project.simplified === true },
       demo: demo ?? null,
+      // Set only while a demo load is half done, so the page can offer to finish it.
+      demoPending: !demo?.issues?.length && demoProgress ? { completed: DEMO_NOTES.filter((n) => demoProgress.notes?.[n.id]?.checked).length, total: DEMO_NOTES.length } : null,
       kpis: {
         notesChecked: results.length,
         needAttention: live.filter((r) => r.status !== 'OK').length,
@@ -534,57 +543,182 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
     return doc(codeBlock(body));
   }
 
-  async function seedDemo({ projectKey, accountId }) {
-    await requireUserPermission(projectKey, 'CREATE_ISSUES', 'create demo delivery notes');
-    const existing = await store.get(keys.demo(projectKey));
+  // ---------- demo data ----------
+  //
+  // "Load demo data" runs as several short resolver calls instead of one long one, because Forge
+  // stops a resolver at 25 s. Each call to seedDemoStep does one unit of work (the price history,
+  // then one note per call) and saves where it got to under keys.demoProgress, so the page just
+  // calls it again until it says done. Pressing the button twice, or again after a call that
+  // died half way, continues from the saved progress and never creates a second set.
+
+  const demoStepMessage = (completed) => (completed < DEMO_NOTES.length ? `Creating note ${completed + 1} of ${DEMO_NOTES.length}` : 'Finishing');
+  const demoCompleted = (progress) => DEMO_NOTES.filter((n) => progress?.notes?.[n.id]?.checked).length;
+
+  /** The work item of a demo note whose creation may have gone through just before a call died. Null when it cannot be found. */
+  async function findCreatedDemoIssue(projectKey, spec, progress) {
+    if (typeof jiraUser.searchIssues !== 'function') return null;
+    const summary = demoSummary(spec);
+    const taken = new Set(Object.values(progress.notes ?? {}).map((n) => n.issueKey));
+    try {
+      const jql = `project = "${projectKey}" AND summary ~ "${summary.replace(/[^A-Za-z0-9 .-]/g, ' ')}" ORDER BY created DESC`;
+      const res = await jiraUser.searchIssues(jql, ['summary', 'created']);
+      // Only a work item made during this load counts, not an older one with the same title.
+      const since = Date.parse(progress.startedAt) - 60000;
+      const recent = (i) => !i.fields?.created || !(Date.parse(i.fields.created) < since);
+      const hit = (res?.issues ?? []).find((i) => i.fields?.summary === summary && !taken.has(i.key) && recent(i));
+      return hit ? { issueKey: hit.key } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function createDemoIssue(projectKey, spec, progress) {
+    const fields = { project: { key: projectKey }, issuetype: { id: progress.issueType.id }, summary: demoSummary(spec), description: descriptionFor(spec), labels: [MARKER_LABEL, DEMO_LABEL] };
+    let created;
+    let labels = fields.labels;
+    try {
+      created = await jiraUser.createIssue(fields);
+    } catch (e) {
+      if (!isJiraStatus(e, 400)) throw e;
+      const { labels: _omit, ...noLabels } = fields;
+      created = await jiraUser.createIssue(noLabels);
+      labels = [];
+    }
+    const issue = { id: created.id, key: created.key, fields: { summary: fields.summary, description: fields.description, issuetype: { id: progress.issueType.id, name: progress.issueType.name }, labels, attachment: [], project: { id: progress.projectId, key: projectKey } } };
+    return { issueKey: created.key, issue };
+  }
+
+  /** Create (unless a previous call already did) and check one demo note. Saves progress after every write that matters. */
+  async function seedDemoNote(projectKey, accountId, spec, progress, { announced = false } = {}) {
+    const save = () => store.set(keys.demoProgress(projectKey), progress);
+    const mark = (issueKey) => store.set(keys.marker(issueKey), { projectKey, at: now(), by: accountId, demo: spec.id });
+    let entry = progress.notes[spec.id] ?? null;
+    let issue = null;
+    if (entry?.issueKey) {
+      // Created by an earlier call that did not get to finish the check. If someone deleted it since, make it again.
+      try {
+        await jiraUser.getIssue(entry.issueKey, ['summary']);
+      } catch (e) {
+        if (!isJiraStatus(e, 404)) throw e;
+        entry = null;
+      }
+    }
+    if (!entry?.issueKey) {
+      // "creating" set by an earlier call means that call may have created the work item and died before saving its key.
+      const found = progress.creating === spec.id && !announced ? await findCreatedDemoIssue(projectKey, spec, progress) : null;
+      if (found) {
+        entry = { issueKey: found.issueKey, checked: false };
+      } else {
+        // Say what is about to be created before creating it: if this call dies between Jira's
+        // answer and the next save, the following call looks for the work item instead of adding another.
+        if (progress.creating !== spec.id) {
+          progress.creating = spec.id;
+          await save();
+        }
+        const created = await createDemoIssue(projectKey, spec, progress);
+        entry = { issueKey: created.issueKey, checked: false };
+        issue = created.issue;
+      }
+      progress.notes[spec.id] = entry;
+      progress.creating = null;
+      await Promise.all([save(), mark(entry.issueKey)]);
+    } else {
+      await mark(entry.issueKey);
+    }
+    const record = await analyzeIssue({ issueKey: entry.issueKey, actor: 'demo', accountId, issue });
+    progress.notes[spec.id] = { issueKey: entry.issueKey, checked: true, title: spec.title, status: record.status, amountInDispute: record.amountInDispute };
+  }
+
+  /**
+   * One short step of "Load demo data". Call it until it returns done.
+   * Returns { done, completed, total, message } plus, when done, the same info seedDemo returns
+   * (seededAt, by, issueType, issues, alreadySeeded). busy means another call holds the lock: wait and call again.
+   */
+  async function seedDemoStep({ projectKey, accountId }) {
+    const total = DEMO_NOTES.length;
+    const [, existing, savedProgress] = await Promise.all([
+      requireUserPermission(projectKey, 'CREATE_ISSUES', 'create demo delivery notes'),
+      store.get(keys.demo(projectKey)),
+      store.get(keys.demoProgress(projectKey)),
+    ]);
     if (existing?.issues?.length) {
+      const already = { ...existing, alreadySeeded: true, done: true, completed: total, total, message: 'Demo data was already loaded' };
       for (const it of existing.issues) {
         try {
           await jiraUser.getIssue(it.issueKey, ['summary']);
-          return { ...existing, alreadySeeded: true };
+          return already;
         } catch (e) {
-          if (!isJiraStatus(e, 404)) return { ...existing, alreadySeeded: true };
+          if (!isJiraStatus(e, 404)) return already;
         }
       }
+      // Every demo note was deleted: load a fresh set.
+      await store.delete(keys.demo(projectKey));
     }
-    const project = await jiraUser.getProject(projectKey);
-    const types = (project.issueTypes ?? []).filter((t) => !t.subtask && (t.hierarchyLevel ?? 0) === 0);
-    const type = types.find((t) => TYPE_NAMES.has(normalize(t.name))) ?? types.find((t) => normalize(t.name) === 'task') ?? types[0];
-    if (!type) throw new InputError(`Project ${projectKey} has no work type Dockside can use for demo notes.`);
 
-    await writeHistory(projectKey, seedHistory());
-    // Create the notes in order so their keys read 1 to 7, then check them in parallel to stay
-    // well inside the 25 s resolver limit. A note that repeats an earlier number is checked last.
-    const createdIssues = [];
-    for (const spec of DEMO_NOTES) {
-      const fields = { project: { key: projectKey }, issuetype: { id: type.id }, summary: demoSummary(spec), description: descriptionFor(spec), labels: [MARKER_LABEL, DEMO_LABEL] };
-      let created;
-      let labels = fields.labels;
-      try {
-        created = await jiraUser.createIssue(fields);
-      } catch (e) {
-        if (!isJiraStatus(e, 400)) throw e;
-        const { labels: _omit, ...noLabels } = fields;
-        created = await jiraUser.createIssue(noLabels);
-        labels = [];
-      }
-      await store.set(keys.marker(created.key), { projectKey, at: now(), by: accountId, demo: spec.id });
-      const issue = { id: created.id, key: created.key, fields: { summary: fields.summary, description: fields.description, issuetype: { id: type.id, name: type.name }, labels, attachment: [], project: { id: project.id, key: projectKey } } };
-      createdIssues.push({ spec, issue });
+    let progress = savedProgress;
+    if (progress?.lockAt && Date.parse(now()) - Date.parse(progress.lockAt) < DEMO_STEP_LOCK_MS) {
+      const completed = demoCompleted(progress);
+      return { done: false, busy: true, completed, total, message: demoStepMessage(completed) };
     }
-    const check = async ({ spec, issue }) => {
-      const record = await analyzeIssue({ issueKey: issue.key, actor: 'demo', accountId, issue });
-      return { issueKey: issue.key, demo: spec.id, title: spec.title, status: record.status, amountInDispute: record.amountInDispute };
+    const release = async () => {
+      progress.lockAt = null;
+      await store.set(keys.demoProgress(projectKey), progress);
     };
-    const first = await Promise.all(createdIssues.filter((c) => !c.spec.duplicateOfDemo).map(check));
-    const later = [];
-    for (const c of createdIssues.filter((x) => x.spec.duplicateOfDemo)) later.push(await check(c));
-    const order = new Map(createdIssues.map((c, i) => [c.issue.key, i]));
-    const created = [...first, ...later].sort((a, b) => order.get(a.issueKey) - order.get(b.issueKey));
-    const info = { seededAt: now(), by: accountId, issueType: type.name, issues: created };
-    await store.set(keys.demo(projectKey), info);
-    await audit(projectKey, { type: 'demo-seeded', by: accountId, detail: `${created.length} synthetic delivery notes and the price history of 4 invented suppliers.` });
-    return info;
+    if (!progress) progress = { startedAt: now(), by: accountId, prepared: false, creating: null, notes: {} };
+    progress.lockAt = now();
+    // The same write says which note this call is about to create (see seedDemoNote). When a
+    // "creating" mark is already there, a call died on that note: keep it so the note is looked up.
+    const upNext = progress.prepared ? DEMO_NOTES.find((n) => !progress.notes[n.id]?.checked) : null;
+    const announced = Boolean(upNext) && !progress.creating && !progress.notes[upNext.id]?.issueKey;
+    if (announced) progress.creating = upNext.id;
+    await store.set(keys.demoProgress(projectKey), progress);
+
+    try {
+      if (!progress.prepared) {
+        const project = await jiraUser.getProject(projectKey);
+        const types = (project.issueTypes ?? []).filter((t) => !t.subtask && (t.hierarchyLevel ?? 0) === 0);
+        const type = types.find((t) => TYPE_NAMES.has(normalize(t.name))) ?? types.find((t) => normalize(t.name) === 'task') ?? types[0];
+        if (!type) throw new InputError(`Project ${projectKey} has no work type Dockside can use for demo notes.`);
+        // Same entries every time, merged by item: writing them again changes nothing.
+        await writeHistory(projectKey, seedHistory());
+        progress.issueType = { id: type.id, name: type.name };
+        progress.projectId = project.id;
+        progress.prepared = true;
+        await release();
+        return { done: false, completed: demoCompleted(progress), total, message: demoStepMessage(demoCompleted(progress)) };
+      }
+
+      // Notes go in order, one per call, so their keys read 1 to 7 and the note that repeats an
+      // earlier number is checked after the one it repeats.
+      const spec = DEMO_NOTES.find((n) => !progress.notes[n.id]?.checked);
+      if (spec) await seedDemoNote(projectKey, accountId, spec, progress, { announced });
+      const completed = demoCompleted(progress);
+      if (completed < total) {
+        await release();
+        return { done: false, completed, total, message: demoStepMessage(completed) };
+      }
+
+      const issues = DEMO_NOTES.map((n) => ({ issueKey: progress.notes[n.id].issueKey, demo: n.id, title: n.title, status: progress.notes[n.id].status, amountInDispute: progress.notes[n.id].amountInDispute }));
+      const info = { seededAt: now(), by: accountId, issueType: progress.issueType.name, issues };
+      await store.set(keys.demo(projectKey), info);
+      await store.delete(keys.demoProgress(projectKey));
+      await audit(projectKey, { type: 'demo-seeded', by: accountId, detail: `${issues.length} synthetic delivery notes and the price history of 4 invented suppliers.` });
+      return { ...info, done: true, completed: total, total, message: `${issues.length} demo delivery notes created` };
+    } catch (e) {
+      // Leave what was saved so the next call continues from it, and free the lock now.
+      await release().catch(() => {});
+      throw e;
+    }
+  }
+
+  /** The whole demo load in one go: the steps above, one after another. The page uses seedDemoStep. */
+  async function seedDemo({ projectKey, accountId }) {
+    for (let i = 0; i < DEMO_NOTES.length + 3; i += 1) {
+      const { done, busy, completed, total, message, ...info } = await seedDemoStep({ projectKey, accountId });
+      if (done) return info;
+      if (busy) throw new InputError('The demo data is being loaded right now. Try again in a moment.');
+    }
+    throw new Error('Demo data did not finish loading.');
   }
 
   // ---------- agent and MCP tools ----------
@@ -754,6 +888,7 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
     saveSettings,
     setupIssueType,
     seedDemo,
+    seedDemoStep,
     tools: {
       check: toolCheck,
       parse: toolParse,

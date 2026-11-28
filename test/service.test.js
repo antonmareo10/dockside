@@ -1,7 +1,7 @@
 // End-to-end tests of the Dockside service layer against in-memory Jira and KVS.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createDockside, AccessError, InputError, keys } from '../src/services/dockside.js';
+import { createDockside, AccessError, InputError, keys, DEMO_STEP_LOCK_MS } from '../src/services/dockside.js';
 import { codeBlock, doc } from '../src/lib/adf.js';
 import { DEMO_NOTES, N6_AGENT_EXTRACTION } from '../src/lib/demo.js';
 import { createJiraWorld, createStore, fixedClock, seededRand } from './fakes.js';
@@ -52,6 +52,158 @@ test('Loading the demo twice does not create a second set', async () => {
   const again = await as(EDITOR).seedDemo({ projectKey: 'KAN', accountId: EDITOR });
   assert.equal(again.alreadySeeded, true);
   assert.deepEqual(again.issues.map((i) => i.issueKey), info.issues.map((i) => i.issueKey));
+});
+
+// ---------- Load demo data in short steps ----------
+
+/** A project where a call can be made to die half way: every storage write fails from the chosen moment on. */
+function stepSetup() {
+  const world = createJiraWorld();
+  world.addProject('KAN');
+  world.grant(EDITOR, 'BROWSE_PROJECTS', 'EDIT_ISSUES', 'CREATE_ISSUES', 'ADD_COMMENTS');
+  world.grant(VIEWER, 'BROWSE_PROJECTS');
+  const real = createStore();
+  const state = { dead: false, failSet: null, t: Date.parse('2026-11-02T09:00:00.000Z') };
+  const store = {
+    ...real,
+    async set(k, v) {
+      if (state.dead) throw new Error('call was cut');
+      if (state.failSet?.(k)) throw new Error('storage hiccup');
+      return real.set(k, v);
+    },
+    async delete(k) {
+      if (state.dead) throw new Error('call was cut');
+      return real.delete(k);
+    },
+  };
+  const now = () => new Date((state.t += 10)).toISOString();
+  const jira = world.user(EDITOR);
+  const createIssue = jira.createIssue;
+  // Counts down on each successful create; at zero the call "dies" right after Jira answered.
+  jira.createIssue = async (fields) => {
+    const r = await createIssue(fields);
+    if (state.dieAfterCreates !== undefined && (state.dieAfterCreates -= 1) === 0) state.dead = true;
+    return r;
+  };
+  const svc = () => createDockside({ jiraUser: jira, jiraApp: world.app(), store, now, rand: seededRand() });
+  const step = () => svc().seedDemoStep({ projectKey: 'KAN', accountId: EDITOR });
+  const finish = async () => {
+    for (let i = 0; i < 20; i += 1) {
+      const r = await step();
+      if (r.done) return r;
+      assert.notEqual(r.busy, true);
+    }
+    throw new Error('never finished');
+  };
+  return { world, store: real, state, svc, step, finish, viewer: () => createDockside({ jiraUser: world.user(VIEWER), jiraApp: world.app(), store, now, rand: seededRand() }) };
+}
+
+const expectOneCleanSet = (world, done) => {
+  assert.equal(world.issues.size, 7);
+  assert.equal(new Set(done.issues.map((i) => i.issueKey)).size, 7);
+  const got = Object.fromEntries(done.issues.map((i) => [i.demo, [i.status, i.amountInDispute]]));
+  for (const spec of DEMO_NOTES) assert.deepEqual(got[spec.id], [spec.expected.status, spec.expected.amountInDispute], spec.id);
+  for (const i of done.issues) assert.equal(dockComments(world, i.issueKey).length, 1, `${i.issueKey} has one Dockside comment`);
+};
+
+test('Load demo data runs as short steps: the history first, then one note per call', async () => {
+  const { world, store, step } = stepSetup();
+  const seen = [];
+  let last;
+  for (let i = 0; i < 8; i += 1) {
+    const before = world.log.length;
+    last = await step();
+    seen.push([last.completed, last.message, world.issues.size]);
+    // No step does more than a handful of Jira calls, whatever the site's speed.
+    assert.ok(world.log.length - before <= 8, `step ${i + 1} made ${world.log.length - before} Jira calls`);
+    assert.equal(last.done, i === 7);
+  }
+  assert.deepEqual(seen.slice(0, 7), [
+    [0, 'Creating note 1 of 7', 0],
+    [1, 'Creating note 2 of 7', 1],
+    [2, 'Creating note 3 of 7', 2],
+    [3, 'Creating note 4 of 7', 3],
+    [4, 'Creating note 5 of 7', 4],
+    [5, 'Creating note 6 of 7', 5],
+    [6, 'Creating note 7 of 7', 6],
+  ]);
+  assert.equal(last.total, 7);
+  assert.deepEqual(last.issues.map((i) => i.issueKey), ['KAN-1', 'KAN-2', 'KAN-3', 'KAN-4', 'KAN-5', 'KAN-6', 'KAN-7']);
+  expectOneCleanSet(world, last);
+  assert.equal(await store.get(keys.demoProgress('KAN')), undefined);
+  const again = await step();
+  assert.equal(again.done, true);
+  assert.equal(again.alreadySeeded, true);
+  assert.equal(world.issues.size, 7);
+});
+
+test('Load demo data: stopping half way and pressing again continues, with no second set', async () => {
+  const { world, step, finish, viewer } = stepSetup();
+  for (let i = 0; i < 4; i += 1) await step(); // history and three notes, then the page is closed
+  assert.equal(world.issues.size, 3);
+  const o = await viewer().projectOverview({ projectKey: 'KAN', accountId: VIEWER });
+  assert.deepEqual(o.demoPending, { completed: 3, total: 7 });
+  assert.equal(o.demo, null);
+  const done = await finish();
+  expectOneCleanSet(world, done);
+  const after = await viewer().projectOverview({ projectKey: 'KAN', accountId: VIEWER });
+  assert.equal(after.demoPending, null);
+  assert.equal(after.kpis.inDispute, 432.91);
+  assert.equal(after.audit.filter((a) => a.type === 'demo-seeded').length, 1);
+});
+
+test('Load demo data: a call cut right after Jira created a note does not leave a duplicate', async () => {
+  const { world, state, step, finish } = stepSetup();
+  await step();
+  await step();
+  state.dieAfterCreates = 1; // the third call creates note 2 in Jira and dies before saving its key
+  await assert.rejects(step, /call was cut/);
+  assert.equal(world.issues.size, 2);
+  state.dead = false;
+  // A second press while the dead call still holds the lock creates nothing.
+  const waiting = await step();
+  assert.equal(waiting.busy, true);
+  assert.equal(waiting.done, false);
+  assert.equal(world.issues.size, 2);
+  state.t += DEMO_STEP_LOCK_MS;
+  const done = await finish();
+  expectOneCleanSet(world, done);
+  assert.deepEqual(done.issues.map((i) => i.issueKey), ['KAN-1', 'KAN-2', 'KAN-3', 'KAN-4', 'KAN-5', 'KAN-6', 'KAN-7']);
+});
+
+test('Load demo data: a step that fails while checking a note is finished by the next press', async () => {
+  const { world, state, step, finish } = stepSetup();
+  await step();
+  state.failSet = (k) => k.startsWith('res#KAN#');
+  await assert.rejects(step, /storage hiccup/);
+  assert.equal(world.issues.size, 1); // created, not yet checked
+  state.failSet = null;
+  const next = await step(); // the lock was freed, so this continues at once
+  assert.notEqual(next.busy, true);
+  assert.equal(next.completed, 1);
+  assert.equal(world.issues.size, 1);
+  expectOneCleanSet(world, await finish());
+});
+
+test('Load demo data: the whole load repeated still leaves seven notes', async () => {
+  const { world, svc, finish } = stepSetup();
+  const done = await finish();
+  for (let i = 0; i < 3; i += 1) {
+    const again = await svc().seedDemo({ projectKey: 'KAN', accountId: EDITOR });
+    assert.equal(again.alreadySeeded, true);
+    assert.deepEqual(again.issues, done.issues);
+  }
+  assert.equal(world.issues.size, 7);
+});
+
+test('Load demo data: after every demo note is deleted, a fresh set is loaded', async () => {
+  const { world, finish } = stepSetup();
+  await finish();
+  world.issues.clear();
+  const done = await finish();
+  assert.equal(done.alreadySeeded, undefined);
+  assert.equal(world.issues.size, 7);
+  assert.equal(done.issues.length, 7);
 });
 
 test('The duplicate note points at the first booking', async () => {

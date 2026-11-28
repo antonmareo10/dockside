@@ -253,21 +253,58 @@ function Settings({ data, onSaved }) {
   );
 }
 
-function DemoBox({ data, onLoaded }) {
-  const [busy, setBusy] = useState(false);
-  const load = async () => {
-    setBusy(true);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const DEMO_RETRY = 'Press "Load demo data" again to continue. Nothing is created twice.';
+
+/**
+ * Loads the demo as several short calls (the price history, then one note per call), so no single
+ * call gets near the 25 s Forge limit. The app saves its progress, so a second press continues.
+ */
+async function runDemoLoad(onProgress) {
+  onProgress('Preparing price history');
+  let waits = 0;
+  for (let call = 0; call < 40; call += 1) {
+    let res;
     try {
-      const res = await invoke('seedDemo');
-      if (!res?.ok) throw new Error(res?.error ?? 'Could not load the demo data.');
-      showFlag({ id: `demo-${Date.now()}`, title: res.data.alreadySeeded ? 'Demo data was already loaded' : `${res.data.issues.length} demo delivery notes created`, type: 'success', isAutoDismiss: true });
-      await onLoaded();
+      res = await invoke('seedDemoStep');
     } catch (e) {
-      showFlag({ id: `demo-e-${Date.now()}`, title: 'Dockside', description: errorText(e), type: 'error', isAutoDismiss: true });
+      throw new Error(`${errorText(e)} ${DEMO_RETRY}`);
+    }
+    if (!res?.ok) throw new Error(res?.code === 'FORBIDDEN' || res?.code === 'BAD_INPUT' ? res.error : `${res?.error ?? 'Could not load the demo data.'} ${DEMO_RETRY}`);
+    const step = res.data;
+    if (step.done) return step;
+    onProgress(step.message);
+    if (step.busy) {
+      // Another press, or a call that died, still holds the load. It frees itself within 30 seconds.
+      waits += 1;
+      if (waits > 15) break;
+      await wait(3000);
+    }
+  }
+  throw new Error(`The demo data is still loading. ${DEMO_RETRY}`);
+}
+
+/** State and handler shared by the two places that show the button. */
+function useDemoLoad(onLoaded) {
+  const [progress, setProgress] = useState(null);
+  const start = async () => {
+    setProgress('Preparing price history');
+    try {
+      const done = await runDemoLoad(setProgress);
+      showFlag({ id: `demo-${Date.now()}`, title: done.alreadySeeded ? 'Demo data was already loaded' : `${done.issues.length} demo delivery notes created`, type: 'success', isAutoDismiss: true });
+    } catch (e) {
+      showFlag({ id: `demo-e-${Date.now()}`, title: 'Dockside', description: errorText(e), type: 'error', isAutoDismiss: false });
     } finally {
-      setBusy(false);
+      // Reload either way: a load that stopped half way has already created some notes.
+      await onLoaded();
+      setProgress(null);
     }
   };
+  return { busy: progress !== null, progress, start };
+}
+
+function DemoBox({ data, onLoaded }) {
+  const { busy, progress, start: load } = useDemoLoad(onLoaded);
   if (data.demo?.issues?.length) {
     return (
       <Stack space="space.100">
@@ -288,9 +325,10 @@ function DemoBox({ data, onLoaded }) {
     <Stack space="space.100">
       <Heading size="xsmall">Demo data</Heading>
       <Text>Creates seven synthetic delivery notes in this project and three months of price history for four invented suppliers. No real business data is used.</Text>
+      {data.demoPending && !busy ? <Text>{`The last load stopped after ${data.demoPending.completed} of ${data.demoPending.total} notes. Press the button to finish it; nothing is created twice.`}</Text> : null}
       <Inline>
         <Button appearance="primary" isDisabled={busy || !data.permissions.canCreate} onClick={load}>
-          {busy ? 'Creating seven notes' : 'Load demo data'}
+          {busy ? progress : data.demoPending ? 'Finish loading demo data' : 'Load demo data'}
         </Button>
       </Inline>
     </Stack>
@@ -299,7 +337,6 @@ function DemoBox({ data, onLoaded }) {
 
 function App() {
   const [state, setState] = useState({ loading: true });
-  const [seeding, setSeeding] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -314,6 +351,8 @@ function App() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const { busy: seeding, progress: seedProgress, start: seed } = useDemoLoad(load);
 
   if (state.loading) {
     return (
@@ -337,36 +376,23 @@ function App() {
   }
 
   const d = state.data;
-  const seed = async () => {
-    setSeeding(true);
-    try {
-      const res = await invoke('seedDemo');
-      if (!res?.ok) throw new Error(res?.error ?? 'Could not load the demo data.');
-      showFlag({ id: `demo-${Date.now()}`, title: `${res.data.issues.length} demo delivery notes created`, type: 'success', isAutoDismiss: true });
-      await load();
-    } catch (e) {
-      showFlag({ id: `demo-e-${Date.now()}`, title: 'Dockside', description: errorText(e), type: 'error', isAutoDismiss: true });
-    } finally {
-      setSeeding(false);
-    }
-  };
-
   const header = (
     <Stack space="space.050">
       <Text color="color.text.subtle">Supplier delivery notes checked against the prices you agreed, what you ordered, VAT and their own arithmetic.</Text>
     </Stack>
   );
 
-  if (!d.notes.length) {
+  // While the demo is loading, stay on this screen so the progress stays in view.
+  if (!d.notes.length || seeding) {
     return (
       <Stack space="space.300">
         {header}
         <EmptyState
-          header="No delivery notes checked yet"
+          header={seeding ? 'Loading demo data' : 'No delivery notes checked yet'}
           description="Load the demo to see seven invented notes, one clean and six with known problems: a price rise, goods nobody ordered, butter billed but not delivered, a wrong VAT rate, a note sent twice, a hand-typed note and one with nothing to read. Or paste a real note into a work item and mark it as a delivery note."
           primaryAction={
             <Button appearance="primary" isDisabled={seeding || !d.permissions.canCreate} onClick={seed}>
-              {seeding ? 'Creating seven notes' : 'Load demo data'}
+              {seeding ? seedProgress : 'Load demo data'}
             </Button>
           }
         />
@@ -379,6 +405,16 @@ function App() {
   return (
     <Stack space="space.300">
       {header}
+      {d.demoPending ? (
+        <SectionMessage appearance="warning" title="The demo data did not finish loading">
+          <Stack space="space.100">
+            <Text>{`${d.demoPending.completed} of ${d.demoPending.total} demo notes are ready. Finish the load to get the rest; nothing is created twice.`}</Text>
+            <Inline>
+              <Button isDisabled={!d.permissions.canCreate} onClick={seed}>Finish loading demo data</Button>
+            </Inline>
+          </Stack>
+        </SectionMessage>
+      ) : null}
       <Inline space="space.150" shouldWrap>
         <Tile
           label="In dispute"

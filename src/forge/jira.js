@@ -34,6 +34,7 @@ export function makeJira(mode) {
   return {
     mode,
     getIssue: (key, fields) => send('getIssue', as().requestJira(route`/rest/api/3/issue/${key}?fields=${fields.join(',')}`, { method: 'GET', headers: ACCEPT })),
+    searchIssues: (jql, fields) => send('searchIssues', as().requestJira(route`/rest/api/3/search/jql?jql=${jql}&fields=${fields.join(',')}&maxResults=20`, { method: 'GET', headers: ACCEPT })),
     getAttachmentText: (id) => send('getAttachment', as().requestJira(route`/rest/api/3/attachment/content/${id}`, { method: 'GET', headers: { Accept: '*/*' } }), true),
     addComment: (key, adf) => send('addComment', as().requestJira(route`/rest/api/3/issue/${key}/comment`, { method: 'POST', headers: HEADERS, body: JSON.stringify({ body: adf }) })),
     updateLabels: (key, { add = [], remove = [] }) =>
