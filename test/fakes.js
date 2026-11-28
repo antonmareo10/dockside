@@ -99,7 +99,11 @@ export function createJiraWorld() {
       async searchIssues(jql, fields) {
         guard('searchIssues');
         const projectKey = /project = "([^"]+)"/.exec(jql)?.[1];
-        const found = [...issues.values()].filter((i) => i.fields.project.key === projectKey && canSee(projectKey)).reverse();
+        // Like Jira's text search: every word asked for must be a whole word of the title. A letter with an accent is not its plain letter.
+        const words = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+        const asked = /summary ~ "([^"]*)"/.exec(jql)?.[1];
+        const matches = (i) => asked === undefined || words(asked).every((w) => words(i.fields.summary).includes(w));
+        const found = [...issues.values()].filter((i) => i.fields.project.key === projectKey && canSee(projectKey) && matches(i)).reverse().slice(0, 20);
         return { issues: found.map((i) => ({ id: i.id, key: i.key, fields: Object.fromEntries(fields.filter((f) => f in i.fields).map((f) => [f, structuredClone(i.fields[f])])) })) };
       },
       async getAttachmentText(id) {

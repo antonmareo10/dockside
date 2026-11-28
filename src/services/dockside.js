@@ -560,7 +560,9 @@ export function createDockside({ jiraUser, jiraApp, store, now = () => new Date(
     const summary = demoSummary(spec);
     const taken = new Set(Object.values(progress.notes ?? {}).map((n) => n.issueKey));
     try {
-      const jql = `project = "${projectKey}" AND summary ~ "${summary.replace(/[^A-Za-z0-9 .-]/g, ' ')}" ORDER BY created DESC`;
+      // No text filter here: Jira's text search does not find a title reliably once accents are
+      // involved ("Lácteos"). The newest work items of the project are compared by exact title below.
+      const jql = `project = "${projectKey}" ORDER BY created DESC`;
       const res = await jiraUser.searchIssues(jql, ['summary', 'created']);
       // Only a work item made during this load counts, not an older one with the same title.
       const since = Date.parse(progress.startedAt) - 60000;

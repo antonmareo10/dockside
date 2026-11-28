@@ -171,6 +171,20 @@ test('Load demo data: a call cut right after Jira created a note does not leave 
   assert.deepEqual(done.issues.map((i) => i.issueKey), ['KAN-1', 'KAN-2', 'KAN-3', 'KAN-4', 'KAN-5', 'KAN-6', 'KAN-7']);
 });
 
+test('Load demo data: a cut right after creating the note with an accent in its title does not leave a duplicate', async () => {
+  const { world, state, step, finish } = stepSetup();
+  for (let i = 0; i < 4; i += 1) await step(); // price history and notes 1 to 3
+  state.dieAfterCreates = 1; // the fifth call creates note 4 (supplier "Lácteos Prado Alto S.L.") and dies before saving its key
+  await assert.rejects(step, /call was cut/);
+  assert.equal(world.issues.size, 4);
+  assert.match(world.issues.get('KAN-4').fields.summary, /Lácteos/);
+  state.dead = false;
+  state.t += DEMO_STEP_LOCK_MS;
+  const done = await finish();
+  expectOneCleanSet(world, done);
+  assert.deepEqual(done.issues.map((i) => i.issueKey), ['KAN-1', 'KAN-2', 'KAN-3', 'KAN-4', 'KAN-5', 'KAN-6', 'KAN-7']);
+});
+
 test('Load demo data: a step that fails while checking a note is finished by the next press', async () => {
   const { world, state, step, finish } = stepSetup();
   await step();
