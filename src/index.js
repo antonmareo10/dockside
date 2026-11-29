@@ -54,7 +54,13 @@ resolver.define('projectOverview', wrap((req) => dockside().projectOverview({ pr
 resolver.define('saveSettings', wrap((req) => dockside().saveSettings({ projectKey: projectKeyOf(req), settings: req.payload?.settings, accountId: accountOf(req) })));
 resolver.define('setupIssueType', wrap((req) => dockside().setupIssueType({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
 // "Load demo data" is several short calls: the page invokes seedDemoStep until it answers done. Each one stays far from the 25 s limit.
-resolver.define('seedDemoStep', wrap((req) => dockside().seedDemoStep({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
+// Each call logs how long it took, so the real time per step can be read with `forge logs` after a load.
+resolver.define('seedDemoStep', wrap(async (req) => {
+  const started = Date.now();
+  const step = await dockside().seedDemoStep({ projectKey: projectKeyOf(req), accountId: accountOf(req) });
+  console.log(`Dockside demo step ${step.completed}/${step.total}${step.done ? ' done' : step.busy ? ' busy' : ''}: ${Date.now() - started} ms`);
+  return step;
+}));
 // Kept for a page that was already open when the app was updated.
 resolver.define('seedDemo', wrap((req) => dockside().seedDemo({ projectKey: projectKeyOf(req), accountId: accountOf(req) })));
 
