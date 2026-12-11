@@ -86,11 +86,11 @@ Every Jira call keeps its route inline so `forge lint` can match it to these sco
 
 ## Bonus prizes
 
-I'm entering two bonus prizes.
+I'm entering one bonus prize, Best Agents - Rovo: the entry form took a single choice. The MCP side below is part of the same app.
 
 Best Rovo agent. The app ships a `rovo:agent`, the Receiving Clerk, backed by 7 `action` modules. You can ask it "Which suppliers raised prices this month?" or "What's still in dispute?", have it check the note on the current work item, or hand it a note the parser can't read. Its extractions go back through `check-delivery-note`, which rejects any line whose quote isn't in the note or whose numbers aren't in the quote, so the agent can't invent a line or change a figure without it showing. Decisions stay with people: the agent records an approval or a dispute only when asked, through an `UPDATE` action that runs with the user's own permissions. The panel opens the agent with `rovo.open` and a prompt that already names the work item.
 
-Best app with Atlassian MCP. The `rovo:mcp` module exposes 5 read-only tools: `check-delivery-note`, `parse-delivery-note`, `get-price-history`, `list-open-discrepancies` and `list-price-changes`. They're available to custom agents in Rovo Studio and, once a site admin turns on external exposure (Atlassian Administration, Apps, Sites, Connected apps, Dockside), to any MCP client at `https://mcp.atlassian.com/forge/<appId>`. A purchasing manager can ask their own AI client "which suppliers raised prices in KAN this quarter" and get an answer from the same engine, limited to what that person can see in Jira.
+Atlassian MCP. The `rovo:mcp` module exposes 5 read-only tools: `check-delivery-note`, `parse-delivery-note`, `get-price-history`, `list-open-discrepancies` and `list-price-changes`. They're available to custom agents in Rovo Studio and, once a site admin turns on external exposure (Atlassian Administration, Apps, Sites, Connected apps, Dockside), to any MCP client at `https://mcp.atlassian.com/forge/<appId>`. A purchasing manager can ask their own AI client "which suppliers raised prices in KAN this quarter" and get an answer from the same engine, limited to what that person can see in Jira.
 
 For third-party agents there is an open skill file, [skills/dockside/SKILL.md](skills/dockside/SKILL.md): which tool answers which question, how to pass findings on with their line and quote, and how to send a reading of a hand-typed note back for checking.
 
